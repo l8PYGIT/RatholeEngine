@@ -3881,9 +3881,21 @@ class Handler(BaseHTTPRequestHandler):
         if r_nd.get("rc") != 0:
             # Rollback Iran cleanly so fleet does not stay half-applied
             rb_cmd = build_iran_cmd("bench_rollback", {})
-            run_on_server(iran_srv, rb_cmd, timeout=30)
-            audit_log(self._user(), node_name, "tuner_apply", "node failed; rolled back iran", r_nd.get("rc", 1))
-            return self._send(200, {"ok": False, "iran": r_ir, "node": r_nd, "rolled_back_iran": True, "error": r_nd.get("err") or r_nd.get("out")})
+            rb = run_on_server(iran_srv, rb_cmd, timeout=30)
+            try:
+                result = _extract_json_obj(rb.get("out") or "")
+            except ValueError:
+                result = {}
+            restored = rb.get("rc") == 0 and result.get("ok") is True
+            error = r_nd.get("err") or r_nd.get("out") or "node apply failed"
+            detail = "node failed; rolled back iran"
+            if not restored:
+                reason = rb.get("err") or result.get("detail") or rb.get("out") or "unconfirmed"
+                detail = f"iran rollback failed (rc={rb.get('rc')}): {reason}"
+                error = f"{error}; {detail}"
+            audit_log(self._user(), node_name, "tuner_apply", detail, r_nd.get("rc", 1))
+            return self._send(200, {"ok": False, "iran": r_ir, "node": r_nd,
+                                    "rolled_back_iran": restored, "iran_rollback": rb, "error": error})
         audit_log(self._user(), f"{iran_name}+{node_name}", "tuner_apply", (prof_obj.get("meta") or {}).get("name", "profile"), 0)
         return self._send(200, {"ok": True, "iran": r_ir, "node": r_nd, "iran_result": ir_parsed, "node_result": nd_parsed})
 

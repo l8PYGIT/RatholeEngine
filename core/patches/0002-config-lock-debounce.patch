@@ -57,7 +57,7 @@ index 745f63b..5e8da27 100644
  snowstorm = { version = "0.4", optional = true, features = [
      "stream",
 diff --git a/src/config_watcher.rs b/src/config_watcher.rs
-index 993fdcc..bd8631d 100644
+index 993fdcc..a8977fc 100644
 --- a/src/config_watcher.rs
 +++ b/src/config_watcher.rs
 @@ -2,11 +2,14 @@ use crate::{
@@ -70,13 +70,13 @@ index 993fdcc..bd8631d 100644
  use std::{
      collections::HashMap,
      env,
-+    fs::OpenOptions,
++    fs::File,
      path::{Path, PathBuf},
 +    time::Duration,
  };
  use tokio::sync::{broadcast, mpsc};
  use tracing::{error, info, instrument};
-@@ -14,6 +17,52 @@ use tracing::{error, info, instrument};
+@@ -14,6 +17,58 @@ use tracing::{error, info, instrument};
  #[cfg(feature = "notify")]
  use notify::{EventKind, RecursiveMode, Watcher};
  
@@ -95,21 +95,27 @@ index 993fdcc..bd8631d 100644
 +    for attempt in 0..CONFIG_READ_RETRIES {
 +        let path = path.to_owned();
 +        let result = tokio::task::spawn_blocking(move || -> Result<Config> {
-+            let lock = OpenOptions::new()
-+                .create(true)
-+                .read(true)
-+                .write(true)
-+                .open(config_lock_path(&path))
-+                .with_context(|| "Failed to open the configuration lock")?;
-+            FileExt::lock_shared(&lock)
-+                .with_context(|| "Failed to acquire the shared configuration lock")?;
++            // ProtectSystem=full makes /etc read-only. Only writers create the sidecar.
++            let lock_path = config_lock_path(&path);
++            let lock = match File::open(&lock_path) {
++                Ok(file) => {
++                    FileExt::lock_shared(&file)
++                        .with_context(|| "Failed to acquire the shared configuration lock")?;
++                    Some(file)
++                }
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
++                Err(e) => return Err(e).context("Failed to open the configuration lock"),
++            };
 +            let raw = std::fs::read_to_string(&path)
 +                .with_context(|| format!("Failed to read the config {:?}", path))?;
-+            let config = Config::from_str(&raw).with_context(|| {
++            // A first writer may have created the persistent lock during our read.
++            if lock.is_none() && lock_path.try_exists()? {
++                return Err(anyhow!("Configuration lock appeared during read"));
++            }
++            drop(lock);
++            Config::from_str(&raw).with_context(|| {
 +                "Configuration is invalid. Please refer to the configuration specification."
-+            });
-+            let _ = FileExt::unlock(&lock);
-+            config
++            })
 +        })
 +        .await
 +        .map_err(|error| anyhow!("Configuration reader task failed: {error}"))?;
@@ -129,7 +135,7 @@ index 993fdcc..bd8631d 100644
  #[derive(Debug, PartialEq, Eq, Clone)]
  pub enum ConfigChange {
      General(Box<Config>), // Trigger a full restart
-@@ -100,7 +149,7 @@ pub struct ConfigWatcherHandle {
+@@ -100,7 +155,7 @@ pub struct ConfigWatcherHandle {
  impl ConfigWatcherHandle {
      pub async fn new(path: &Path, shutdown_rx: broadcast::Receiver<bool>) -> Result<Self> {
          let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -138,7 +144,7 @@ index 993fdcc..bd8631d 100644
  
          // Initial start
          event_tx
-@@ -170,8 +219,10 @@ async fn config_watcher(
+@@ -170,8 +225,10 @@ async fn config_watcher(
            e = fevent_rx.recv() => {
              match e {
                Some(_) => {
@@ -150,7 +156,7 @@ index 993fdcc..bd8631d 100644
                        Ok(v) => v,
                        Err(e) => {
                          error!("{:#}", e);
-@@ -266,6 +317,41 @@ mod test {
+@@ -266,6 +323,48 @@ mod test {
  
      use super::*;
  
@@ -184,8 +190,15 @@ index 993fdcc..bd8631d 100644
 +
 +        let config = reader.await??;
 +        assert!(config.client.is_some());
++        drop(lock);
++        let mut permissions = std::fs::metadata(&lock_path)?.permissions();
++        permissions.set_readonly(true);
++        std::fs::set_permissions(&lock_path, permissions)?;
++        assert!(try_read_config(&path).await?.client.is_some());
++        std::fs::remove_file(&lock_path)?;
++        assert!(try_read_config(&path).await?.client.is_some());
++        assert!(!lock_path.exists());
 +        let _ = std::fs::remove_file(path);
-+        let _ = std::fs::remove_file(lock_path);
 +        Ok(())
 +    }
 +

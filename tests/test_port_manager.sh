@@ -90,6 +90,25 @@ jq -n \
     nodes:[{name:"n1", port:1001, inbound_port:8444, token:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", transport:"ws"}]}' \
   > "$STATE"
 
+# Isolate collision checks from the subsequent allocation tests.
+(
+  STATE="$D/collisions.json"
+  jq '.nodes[0].api_local_port = 7001 | .nodes[0].api_token = "test"' "$D/state.json" > "$STATE"
+  if (cmd_port add 3210 443 --name n1_api) >/dev/null 2>&1; then fail "accepted API service collision"; fi
+  cmd_port add 20999,21000 same --proxy-protocol >/dev/null
+  jq -e '[.ports[].local_port] == [21001,21002]' "$STATE" >/dev/null || fail "batch reused public port"
+  assert_toml "$SERVER_TOML"
+  cmd_port add 3211 443 --name foo_api >/dev/null
+  cmd_port add 3212 443 --name bar --proto both >/dev/null
+  if (cmd_add foo 443 8081) >/dev/null 2>&1; then fail "accepted derived API collision"; fi
+  if (cmd_add bar_udp 443) >/dev/null 2>&1; then fail "accepted derived UDP collision"; fi
+  cmd_add foo 443 >/dev/null
+  cp "$STATE" "$D/before-edit"
+  if (cmd_edit foo --inbound 444 --api-port 8081) >/dev/null 2>&1; then fail "accepted API collision on edit"; fi
+  cmp "$STATE" "$D/before-edit" || fail "rejected edit mutated state"
+)
+ok "service names and batch proxy ports are unique"
+
 # 1. Single TCP direct rule (no nginx stream, direct 0.0.0.0:2083 bind in server.toml)
 cmd_port add 2083 443 --transport ws --node-server trk01 --note "VLESS REALITY" >/dev/null
 assert_toml "$SERVER_TOML"

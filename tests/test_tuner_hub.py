@@ -430,6 +430,7 @@ class TestTunerHubHttpApi(unittest.TestCase):
 
             # 2) Node confirmation failure triggers immediate Iran rollback
             node_confirm_failed_cmds = []
+            rollback = {"rc": 0, "out": json.dumps({"ok": True}), "err": ""}
 
             def run_confirm_fail(srv, cmd, timeout=60):
                 node_confirm_failed_cmds.append(list(cmd))
@@ -442,7 +443,7 @@ class TestTunerHubHttpApi(unittest.TestCase):
                 if cmd[:4] == ["ratholenode", "bench", "confirm", "nd222"]:
                     return {"rc": 1, "out": "", "err": "Agent connection reset"}
                 if cmd[:3] == ["ratholectl", "bench", "rollback"]:
-                    return {"rc": 0, "out": json.dumps({"ok": True}), "err": ""}
+                    return rollback
                 return {"rc": 0, "out": "{}", "err": ""}
 
             hub.run_on_server = run_confirm_fail
@@ -452,6 +453,14 @@ class TestTunerHubHttpApi(unittest.TestCase):
             self.assertTrue(cf_res.get("rolled_back_iran"))
             self.assertIn("auto-rolling back", cf_res.get("error", ""))
             self.assertTrue(any(c[:3] == ["ratholectl", "bench", "rollback"] for c in node_confirm_failed_cmds))
+
+            for rollback in ({"rc": 1, "err": "offline", "out": ""},
+                             {"rc": 0, "err": "", "out": '{"ok":false,"detail":"nothing applied"}'}):
+                status, failed = self._req("POST", "/api/tuner/apply", {"iran": "rp01", "node": "trk01", "profile": b64})
+                self.assertEqual(status, 200)
+                self.assertFalse(failed["rolled_back_iran"])
+                self.assertEqual(failed["iran_rollback"], rollback)
+                self.assertIn("iran rollback failed", failed["error"])
         finally:
             hub.run_on_server = orig_run
             hub.MOCK = True

@@ -425,8 +425,11 @@ cmd_add(){
   is_reserved_name "$name" && die "name '$name' rezerv shode (ba masir-e sabet-e nginx tadakhol darad); name-e digari entekhab kon."
   echo "$inbound" | grep -qE '^[0-9]+$' || die "inbound bayad adad bashad."
   [ -n "$api_port" ] && { echo "$api_port" | grep -qE '^[0-9]+$' || die "port api bayad adad bashad."; }
-  if jq -e --arg n "$name" '.nodes[]|select(.name==$n)' "$STATE" >/dev/null; then
-    die "node '$name' az ghabl vojood darad."
+  if _port_rule_name_taken "$name"; then
+    die "name '$name' ghablan dar node/ports estefade shode."
+  fi
+  if [ -n "$api_port" ] && _port_rule_name_taken "${name}_api"; then
+    die "name '${name}_api' ghablan estefade shode."
   fi
   # node va reverse-proxy HAR DO dar map-e /<name> mineshinand — esm-e tekrari yani
   # do location-e mote'arez dar nginx. pas har do jahat check mishavad.
@@ -1697,6 +1700,13 @@ cmd_edit(){
     --api-port) api="$2"; shift 2;;
     *) shift;;
   esac; done
+
+  # Validate the new API service before changing either field.
+  if [ -n "$api" ] && [ "$api" != off ] &&
+     ! jq -e --arg n "$name" 'any(.nodes[]; .name == $n and .api_local_port)' "$STATE" >/dev/null &&
+     _port_rule_name_taken "${name}_api"; then
+    die "name '${name}_api' ghablan estefade shode."
+  fi
 
   if [ -n "$inbound" ]; then
     echo "$inbound" | grep -qE '^[0-9]+$' || die "inbound bayad adad bashad."
@@ -4556,7 +4566,7 @@ _port_ufw_sync(){
 _port_rule_name_taken(){
   local n="$1"
   jq -e --arg n "$n" '
-    any(.nodes[]?; .name == $n)
+    any(.nodes[]?; .name == $n or (.api_local_port and (.name + "_api") == $n))
     or any((.ports // [])[]?; .name == $n or ((.proto // "tcp") == "both" and (.name + "_udp") == $n))
   ' "$STATE" >/dev/null 2>&1
 }
@@ -4678,12 +4688,11 @@ cmd_port_add(){
   local batch_count="${#ports[@]}"
 
   local p inb rname tok lp next_lp_start=21000 next_lp_used=""
-  local batch_ports_seen=" " batch_names_seen=" "
+  local batch_ports_seen="${expanded//$'\n'/ }" batch_names_seen=" "
   local -a pending_objs=()
 
   for p in "${ports[@]}"; do
     check_public_port_free "$p" "$proto"
-    batch_ports_seen="${batch_ports_seen}${p} "
 
     if [ "$inb_spec" = "same" ]; then
       inb="$p"
